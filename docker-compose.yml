@@ -1,0 +1,31 @@
+# Local setup: PostgreSQL + ingest server. Put TLS in front (Caddy, nginx or a
+# load balancer) before any node talks to it over a real network.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: rumsnod
+      POSTGRES_USER: rumsnod
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+    volumes:
+      - db:/var/lib/postgresql/data
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "rumsnod"]
+      interval: 5s
+      retries: 10
+
+  ingest:
+    build: ./server
+    environment:
+      DATABASE_URL: postgresql://rumsnod:${DB_PASSWORD}@db:5432/rumsnod
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN in .env}
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  db:

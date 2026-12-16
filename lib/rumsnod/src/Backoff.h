@@ -3,8 +3,8 @@
 
 namespace rumsnod {
 
-// Exponentiell väntetid mellan sändförsök, med tak. Hindrar att hundra rum hamrar på
-// servern samtidigt efter ett nätverksavbrott. `jitter` (0..1) sprider ut försöken.
+// Exponential retry delay with a cap. jitter in [0, 1] shortens the delay by
+// up to half, so a hotel full of nodes doesn't retry in lockstep after an outage.
 class Backoff {
 public:
     Backoff(uint32_t baseMs, uint32_t maxMs) : base_(baseMs), max_(maxMs) {}

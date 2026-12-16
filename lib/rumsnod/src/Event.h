@@ -5,11 +5,13 @@ namespace rumsnod {
 
 enum class EventType : uint8_t { DoorOpen, DoorClose, Motion, Occupied, Vacant, Temperature };
 
+// seq restarts at 1 on every boot. Together with the boot counter that the
+// node keeps in flash, (boot, seq) is unique and lets the server drop resends.
 struct Event {
-    uint32_t seq;      // löpnummer från noden, gör att servern kan avdubbla omsändningar
-    uint32_t uptimeS;  // sekunder sedan start; servern sätter riktig tid vid mottagning
+    uint32_t seq;
+    uint32_t uptimeS;
     EventType type;
-    int16_t value;     // t.ex. temperatur i tiondels grader, annars 0
+    int16_t value;  // tenths of a degree for Temperature, otherwise 0
 };
 
 const char* toString(EventType t);

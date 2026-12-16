@@ -1,5 +1,6 @@
 name: ci
 on: [push, pull_request]
+
 jobs:
   firmware:
     runs-on: ubuntu-latest
@@ -10,6 +11,7 @@ jobs:
       - run: pip install platformio
       - run: pio test -e native
       - run: cp src/config.example.h src/config.h && pio run -e esp32dev
+
   server:
     runs-on: ubuntu-latest
     services:
@@ -20,12 +22,12 @@ jobs:
         options: --health-cmd pg_isready --health-interval 5s --health-retries 10
     env:
       DATABASE_URL: postgresql://postgres:test@localhost:5432/rumsnod
+    defaults:
+      run: { working-directory: server }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - run: psql "$DATABASE_URL" -f db/schema.sql
-      - run: npm ci || npm install
-        working-directory: server
+      - run: psql "$DATABASE_URL" -f ../db/schema.sql
+      - run: npm ci
       - run: npm test
-        working-directory: server

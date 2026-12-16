@@ -1,57 +1,95 @@
 # Rumsnod
 
-Sensornod för hotellrum på ESP32: dörrkontakt, rörelsesensor och temperatur. Noden avgör om rummet
-är upptaget och skickar händelser till en liten ingest-server som sparar dem i PostgreSQL.
-Byggt för att lära mig mikrokontroller i C++ på riktigt, med samma krav som en produkt i drift:
-den får inte tappa data när wifi försvinner, och servern får inte räkna dubbelt när noden skickar om.
+En sensornod för hotellrum byggd på ESP32. Den läser av dörren, en rörelsesensor och temperaturen,
+räknar ut om rummet är upptaget och skickar händelserna till en liten server som sparar dem i
+PostgreSQL. Receptionen kan sedan se vilka rum som är tomma, till exempel för att städa eller sänka
+värmen.
 
 ```
-[reed + PIR + NTC] -> ESP32 (C++/Arduino) -> HTTP POST /ingest (TypeScript) -> PostgreSQL
+reed-kontakt ─┐
+PIR ──────────┼─> ESP32 (C++) ──HTTPS──> ingest (Node/TypeScript) ──> PostgreSQL ──> GET /rooms
+NTC ──────────┘
 ```
 
-## Firmware (`src/`, `lib/rumsnod/`)
+## Vad som var svårt
 
-All logik som går att testa ligger i hårdvaruoberoende klasser i `lib/rumsnod` och körs i tester på
-datorn. `src/main.cpp` är bara kopplingen till pinnar, wifi och HTTP.
+Det mesta här handlar om vad som händer när något går fel, inte om själva sensorerna.
 
-| Klass | Vad den löser |
+**Nätet försvinner.** Händelser ligger i en ringbuffert i RAM (256 platser, ingen heap) och tas
+bort först när servern har svarat 200. Går nätet ner länge skrivs de äldsta över, och noden talar
+om hur många som tappades så att det syns på serversidan.
+
+**Svaret kommer inte fram.** Då skickar noden samma batch igen. Varje händelse har nyckeln
+`(nod, boot, seq)` i databasen, så en omsändning blir inga dubbletter.
+
+**Noden startar om.** `seq` börjar om på 1 efter en omstart. Utan mer information skulle servern
+tro att alla nya händelser var omsändningar och kasta dem. Därför räknar noden upp en
+boot-räknare i flash vid varje start, och den ingår i nyckeln.
+
+**`millis()` slår runt efter 49 dagar.** Allt som räknar tid använder en 64-bitars upptid
+(`Uptime.h`), annars kunde ett rum markeras som tomt i förtid precis vid övergången.
+
+**Noden har ingen klocka.** Varje batch skickar med nodens upptid. Servern räknar ut när varje
+händelse hände som `mottagen - (now - t)`, vilket stämmer inom nätverksfördröjningen.
+
+**Rörelsesensorn ljuger i början.** En HC-SR501 ger falsklarm första minuten efter strömpåslag,
+så rörelse ignoreras då.
+
+## Säkerhet
+
+- Varje nod har en egen nyckel (`rum-412.<32 slumpbytes>`). Servern sparar bara en SHA-256 av
+  hemligheten och jämför i konstant tid. En nod kan bara skriva som sig själv (annars 403).
+- Noden pratar bara HTTPS och verifierar serverns certifikat mot en inlagd rot-CA.
+- Gränser per nod (10 anrop i följd, sedan 1/s) och för misslyckade inloggningar per adress.
+- Max 64 kB per anrop, max 256 händelser per batch, strikt validering av varje fält.
+  Allt konstigt ger 400 med en läsbar orsak i stället för att sparas.
+- `GET /rooms` kräver en separat admin-token på minst 32 tecken.
+- Tidsgränser för långsamma klienter, och ingen cache på svaren.
+
+## Firmware
+
+Logiken ligger i hårdvaruoberoende klasser i `lib/rumsnod/` och testas på datorn.
+`src/main.cpp` kopplar ihop dem med pinnar, wifi och HTTP.
+
+| Fil | Gör |
 |---|---|
-| `Debouncer` | Studsande dörrkontakt. Godtar ett nytt läge först när signalen varit stabil. Klarar att `millis()` slår runt efter 49 dagar. |
-| `RingBuffer<T,N>` | Händelser väntar här utan heap. `peek` + `drop` gör att inget tas bort förrän servern kvitterat. Full buffert skriver över det äldsta och räknar förlusten. |
-| `OccupancyTracker` | Dörren stängs och rörelse ses efteråt = upptaget. Dörren stängs och ingen rörelse på 10 min = rummet lämnat. |
-| `Backoff` | Exponentiell väntetid med tak och jitter, så att hundra rum inte hamrar servern samtidigt efter ett avbrott. |
-| `encodeBatch` | JSON utan dynamiskt minne. Skriver inget alls om bufferten är för liten, hellre än ett halvt paket. |
+| `Debouncer.h` | Avstudsar dörrkontakten |
+| `OccupancyTracker` i `Occupancy.h` | Dörr stängd + rörelse = upptaget, dörr stängd + ingen rörelse på 10 min = tomt |
+| `RingBuffer.h` | Kö för händelser som väntar på nätet |
+| `Backoff.h` | Exponentiell väntetid med jitter mellan försök |
+| `Thermistor.cpp` | ADC-värde till tiondels grader, avbrott och kortslutning ger ogiltigt värde |
+| `Payload.cpp` | JSON utan dynamiskt minne; skriver inget hellre än halva paket |
+| `Uptime.h` | 64-bitars upptid |
 
-Koppling (finns som `diagram.json` för Wokwi-simulatorn): reed-kontakt GPIO27 mot GND med intern
-pull-up, PIR på GPIO26, NTC 10k i spänningsdelare på GPIO34, status-LED på GPIO2.
+Watchdog på 30 s startar om noden om något hänger sig, och HTTP har 5 s timeout så att ett
+hängande anrop inte triggar den.
 
-```bash
-pio test -e native                                  # 12 enhetstester på datorn
-cp src/config.example.h src/config.h && pio run -e esp32dev   # bygg för ESP32
-```
-
-## Ingest-server (`server/`)
-
-Node 22 + TypeScript utan ramverk. Validerar varje batch strikt (node-id, händelsetyp, rimlig
-temperatur, max 256 händelser, max 64 kB) och sparar i en transaktion.
-
-- **Avdubbling:** primärnyckel `(node_id, seq)` med `ON CONFLICT DO NOTHING`. Om svaret till noden
-  tappas skickar den om samma batch, och då blir det inga dubbletter.
-- **Förlustsiffran** från noden läggs bara på när batchen gav nya rader, annars räknas en omsändning
-  två gånger (det hittade integrationstestet).
-- **503 vid databasfel**, så att noden behåller batchen och försöker igen.
-- Vyn `room_status` ger senaste beläggning per rum.
+Koppling: reed-kontakt GPIO27 mot GND (intern pull-up), PIR GPIO26, NTC 10k i spänningsdelare med
+10k på GPIO34 (ADC1, som fungerar samtidigt som wifi), lysdiod GPIO2. `diagram.json` öppnas i
+Wokwi-simulatorn.
 
 ```bash
-psql "$DATABASE_URL" -f db/schema.sql
-cd server && npm install && npm test   # 6 tester, varav 1 mot riktig PostgreSQL om DATABASE_URL finns
+pio test -e native                     # 21 enhetstester
+cp src/config.example.h src/config.h   # fyll i wifi, nod-id, nyckel, URL och CA
+pio run -e esp32dev -t upload
 ```
 
-Kontraktet mellan delarna är låst i båda ändar: firmware-testet `test_payload_exact_json` och
-servertestet läser exakt samma JSON-sträng.
+## Server
 
-## Inte gjort än
+```bash
+cp .env.example .env                   # sätt DB_PASSWORD och ADMIN_TOKEN
+docker compose up -d
+docker compose exec ingest node dist/scripts/add-node.js rum-412 "Rum 412"   # skriver ut nyckeln en gång
+curl -H "Authorization: Bearer $ADMIN_TOKEN" localhost:3000/rooms
+```
 
-- Kört på fysisk hårdvara. Koden är byggd för ESP32 och simulerbar i Wokwi, men inte lödd ihop.
-- TLS och autentisering per nod. Nästa steg är en nyckel per nod i headern och HTTPS.
-- OTA-uppdatering av firmware.
+Utan Docker: `psql -f db/schema.sql`, sedan `cd server && npm ci && npm test`. Testerna (18 st)
+kör mot en riktig PostgreSQL när `DATABASE_URL` är satt. Formatet mellan nod och server är låst i
+båda ändar: firmware-testet `test_payload_exact_json` och servertestet använder samma JSON-sträng.
+
+## Inte gjort
+
+- Testad i simulator och med enhetstester, inte på ett lött kort i ett riktigt rum än.
+- Ingen OTA-uppdatering av firmware.
+- Nyckeln ligger i klartext i flash. Flash-kryptering på ESP32 är nästa steg för noder som sitter
+  där gäster kommer åt dem.

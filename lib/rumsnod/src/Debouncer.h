@@ -3,8 +3,9 @@
 
 namespace rumsnod {
 
-// Avstudsar en digital ingång (t.ex. en dörrkontakt). Ett nytt läge godtas först när
-// råsignalen har varit stabil i `stableMs` millisekunder. Klarar att millis() slår runt.
+// Debounces a digital input. A new level is accepted once the raw signal has
+// been stable for `stableMs`. Uses unsigned subtraction, so it survives the
+// millis() wrap.
 class Debouncer {
 public:
     enum class Edge { None, Rising, Falling };
@@ -18,7 +19,7 @@ public:
             changedAt_ = nowMs;
             return Edge::None;
         }
-        if (raw != state_ && static_cast<uint32_t>(nowMs - changedAt_) >= stableMs_) {
+        if (raw != state_ && nowMs - changedAt_ >= stableMs_) {
             state_ = raw;
             return raw ? Edge::Rising : Edge::Falling;
         }

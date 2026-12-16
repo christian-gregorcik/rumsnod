@@ -1,4 +1,6 @@
 .pio/
+.vscode/
 src/config.h
 server/node_modules/
 server/dist/
+.env

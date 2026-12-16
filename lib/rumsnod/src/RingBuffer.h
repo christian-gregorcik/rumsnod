@@ -4,12 +4,12 @@
 
 namespace rumsnod {
 
-// Fast buffert utan heap-allokering för händelser som väntar på nätverk.
-// När den är full skrivs den äldsta över och `dropped()` räknas upp, så att servern
-// kan se att data har gått förlorad under ett långt avbrott.
+// Fixed-size queue for events waiting on the network. No heap.
+// When full, the oldest entry is overwritten and dropped() goes up, so the
+// server can tell that data was lost during a long outage.
 template <typename T, size_t N>
 class RingBuffer {
-    static_assert(N > 0, "kapaciteten måste vara större än noll");
+    static_assert(N > 0, "capacity must be non-zero");
 
 public:
     void push(const T& item) {
@@ -23,8 +23,8 @@ public:
         ++count_;
     }
 
-    // Kopierar upp till `max` äldsta element utan att ta bort dem. Ta bort med `drop`
-    // först när servern har kvitterat, annars försvinner data vid ett misslyckat anrop.
+    // Copies up to `max` of the oldest items without removing them. Call drop()
+    // only once the server has acknowledged, otherwise a failed POST loses data.
     size_t peek(T* out, size_t max) const {
         size_t n = max < count_ ? max : count_;
         for (size_t i = 0; i < n; ++i) out[i] = data_[(tail_ + i) % N];

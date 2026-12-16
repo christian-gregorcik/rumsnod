@@ -1,9 +1,16 @@
-// Rumsnod för hotellrum: dörrkontakt, rörelsesensor (PIR) och temperatur (NTC).
-// Händelser buffras lokalt och skickas i batchar till ingest-servern. Vid nätverksfel
-// ligger de kvar i bufferten och skickas om med exponentiell väntetid.
+// Rumsnod: room sensor node for hotels.
+//
+// Reads a door contact, a PIR sensor and an NTC thermistor, works out whether
+// the room is occupied, and posts events in batches to the ingest server.
+// Events wait in RAM while the network is down and are only removed once the
+// server has acknowledged them.
+
 #include <Arduino.h>
 #include <HTTPClient.h>
+#include <Preferences.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <esp_task_wdt.h>
 
 #include "Backoff.h"
 #include "Debouncer.h"
@@ -11,104 +18,160 @@
 #include "Occupancy.h"
 #include "Payload.h"
 #include "RingBuffer.h"
-#include "config.h"  // WIFI_SSID, WIFI_PASS, INGEST_URL, NODE_ID (se config.example.h)
+#include "Thermistor.h"
+#include "Uptime.h"
+#include "config.h"  // see config.example.h
 
 using namespace rumsnod;
 
-constexpr uint8_t PIN_DOOR = 27;  // reed-kontakt mot GND, intern pull-up: HIGH = öppen
-constexpr uint8_t PIN_PIR = 26;
-constexpr uint8_t PIN_NTC = 34;   // spänningsdelare 10k/NTC 10k
-constexpr uint8_t PIN_LED = 2;
-constexpr const char* FW = "0.1.0";
+namespace {
+
+constexpr uint8_t kPinDoor = 27;  // reed switch to GND, internal pull-up: HIGH = open
+constexpr uint8_t kPinPir = 26;
+constexpr uint8_t kPinNtc = 34;   // ADC1, so it keeps working while Wi-Fi is on
+constexpr uint8_t kPinLed = 2;
+
+constexpr const char* kFirmware = "0.2.0";
+constexpr uint32_t kPirWarmupMs = 60000;  // HC-SR501 fires at random while it settles
+constexpr uint32_t kTempIntervalMs = 60000;
+constexpr uint32_t kSendIntervalMs = 2000;
+constexpr uint32_t kHttpTimeoutMs = 5000;
+constexpr uint32_t kWatchdogS = 30;
+constexpr size_t kBatchMax = 32;
 
 Debouncer door(50, true);
 Debouncer pir(200);
 OccupancyTracker occupancy(600);
 RingBuffer<Event, 256> queue;
 Backoff backoff(1000, 60000);
+Uptime uptime;
+WiFiClientSecure tls;
+
+uint32_t bootCount = 0;
 uint32_t seq = 0;
 uint32_t nextSendAt = 0;
 uint32_t nextTempAt = 0;
 
-uint32_t nowS() { return millis() / 1000; }
+void record(EventType type, int16_t value = 0) {
+    queue.push(Event{++seq, uptime.seconds(millis()), type, value});
+}
 
-void record(EventType t, int16_t v = 0) { queue.push(Event{++seq, nowS(), t, v}); }
+// The boot counter lives in flash so (boot, seq) stays unique across restarts.
+uint32_t nextBootCount() {
+    Preferences prefs;
+    prefs.begin("rumsnod", false);
+    uint32_t n = prefs.getUInt("boot", 0) + 1;
+    prefs.putUInt("boot", n);
+    prefs.end();
+    return n;
+}
 
-int16_t readTenthsC() {
-    // Beta-ekvationen för en 10k NTC (B=3950). Ger tiondels grader.
-    float raw = analogRead(PIN_NTC);
-    if (raw <= 0 || raw >= 4095) return INT16_MIN;
-    float r = 10000.0f * raw / (4095.0f - raw);
-    float k = 1.0f / (1.0f / 298.15f + logf(r / 10000.0f) / 3950.0f);
-    return static_cast<int16_t>(lroundf((k - 273.15f) * 10.0f));
+int16_t readTemperature() {
+    uint32_t sum = 0;
+    for (int i = 0; i < 16; ++i) sum += analogRead(kPinNtc);
+    return thermistorTenthsC(sum / 16);
+}
+
+void startWatchdog() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+    esp_task_wdt_config_t cfg = {kWatchdogS * 1000, 0, true};
+    esp_task_wdt_reconfigure(&cfg);
+#else
+    esp_task_wdt_init(kWatchdogS, true);
+#endif
+    esp_task_wdt_add(nullptr);
 }
 
 bool sendBatch() {
-    static Event batch[32];
-    static char body[32 * 64 + 128];
-    size_t n = queue.peek(batch, 32);
+    static Event batch[kBatchMax];
+    static char body[kBatchMax * 72 + 160];
+
+    size_t n = queue.peek(batch, kBatchMax);
     if (n == 0) return true;
-    size_t len = encodeBatch(NODE_ID, FW, queue.dropped(), batch, n, body, sizeof body);
+
+    BatchHeader header{NODE_ID, kFirmware, bootCount, uptime.seconds(millis()), queue.dropped()};
+    size_t len = encodeBatch(header, batch, n, body, sizeof body);
     if (len == 0) return false;
 
     HTTPClient http;
-    http.begin(INGEST_URL);
+    http.setTimeout(kHttpTimeoutMs);
+    if (!http.begin(tls, INGEST_URL)) return false;
     http.addHeader("Content-Type", "application/json");
+    http.addHeader("Authorization", "Bearer " NODE_KEY);
     int code = http.POST(reinterpret_cast<uint8_t*>(body), len);
     http.end();
-    if (code == 200 || code == 201) {
-        queue.drop(n);  // tas bort först när servern har kvitterat
+
+    if (code == 200) {
+        queue.drop(n);
         queue.clearDropped();
         return true;
     }
-    Serial.printf("ingest svarade %d, %u händelser väntar\n", code, static_cast<unsigned>(queue.size()));
+    // 4xx other than 429 will not fix itself by retrying (bad key, bad data).
+    // Keep the events anyway; the buffer caps memory and the server logs the error.
+    Serial.printf("ingest returned %d, %u events waiting\n", code, static_cast<unsigned>(queue.size()));
     return false;
 }
 
+}  // namespace
+
 void setup() {
     Serial.begin(115200);
-    pinMode(PIN_DOOR, INPUT_PULLUP);
-    pinMode(PIN_PIR, INPUT);
-    pinMode(PIN_LED, OUTPUT);
+    pinMode(kPinDoor, INPUT_PULLUP);
+    pinMode(kPinPir, INPUT);
+    pinMode(kPinLed, OUTPUT);
+    analogReadResolution(12);
+
+    bootCount = nextBootCount();
+    tls.setCACert(INGEST_CA_PEM);
+
     WiFi.mode(WIFI_STA);
-    WiFi.begin(WIFI_SSID, WIFI_PASS);  // återansluter av sig själv
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+
+    startWatchdog();
+    Serial.printf("rumsnod %s, node %s, boot %lu\n", kFirmware, NODE_ID, static_cast<unsigned long>(bootCount));
 }
 
 void loop() {
+    esp_task_wdt_reset();
     uint32_t ms = millis();
+    uint64_t upMs = uptime.update(ms);
+    uint32_t nowS = static_cast<uint32_t>(upMs / 1000);
 
-    switch (door.update(digitalRead(PIN_DOOR) == HIGH, ms)) {
-        case Debouncer::Edge::Rising: record(EventType::DoorOpen); break;
+    switch (door.update(digitalRead(kPinDoor) == HIGH, ms)) {
+        case Debouncer::Edge::Rising:
+            record(EventType::DoorOpen);
+            break;
         case Debouncer::Edge::Falling:
             record(EventType::DoorClose);
-            occupancy.onDoorClosed(nowS());
+            occupancy.onDoorClosed(nowS);
             break;
-        default: break;
+        default:
+            break;
     }
 
-    OccupancyTracker::Change change = OccupancyTracker::Change::None;
-    if (pir.update(digitalRead(PIN_PIR) == HIGH, ms) == Debouncer::Edge::Rising) {
+    OccupancyTracker::Change change = occupancy.tick(nowS);
+    bool motion = pir.update(digitalRead(kPinPir) == HIGH, ms) == Debouncer::Edge::Rising;
+    if (motion && upMs >= kPirWarmupMs) {  // upMs, so this does not re-arm when millis() wraps
         record(EventType::Motion);
-        change = occupancy.onMotion(nowS());
-    } else {
-        change = occupancy.tick(nowS());
+        change = occupancy.onMotion();
     }
     if (change == OccupancyTracker::Change::BecameOccupied) record(EventType::Occupied);
     if (change == OccupancyTracker::Change::BecameVacant) record(EventType::Vacant);
-    digitalWrite(PIN_LED, occupancy.state() == OccupancyTracker::State::Occupied);
+    digitalWrite(kPinLed, occupancy.state() == OccupancyTracker::State::Occupied);
 
     if (static_cast<int32_t>(ms - nextTempAt) >= 0) {
-        int16_t t = readTenthsC();
-        if (t != INT16_MIN) record(EventType::Temperature, t);
-        nextTempAt = ms + 60000;
+        int16_t t = readTemperature();
+        if (t != kInvalidTemperature) record(EventType::Temperature, t);
+        nextTempAt = ms + kTempIntervalMs;
     }
 
     if (WiFi.status() == WL_CONNECTED && !queue.empty() && static_cast<int32_t>(ms - nextSendAt) >= 0) {
         if (sendBatch()) {
             backoff.reset();
-            nextSendAt = ms + 2000;
+            nextSendAt = millis() + kSendIntervalMs;
         } else {
-            nextSendAt = ms + backoff.nextDelayMs(static_cast<float>(esp_random() % 100) / 100.0f);
+            nextSendAt = millis() + backoff.nextDelayMs(static_cast<float>(esp_random() % 1000) / 1000.0f);
         }
     }
     delay(5);
