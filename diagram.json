@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "author": "Christian Gregorcik",
+  "editor": "wokwi",
+  "parts": [
+    { "type": "board-esp32-devkit-c-v4", "id": "esp", "top": 0, "left": 0, "attrs": {} },
+    { "type": "wokwi-slide-switch", "id": "door", "top": -90, "left": 160, "attrs": {} },
+    { "type": "wokwi-pir-motion-sensor", "id": "pir", "top": -100, "left": 260, "attrs": {} },
+    { "type": "wokwi-ntc-temperature-sensor", "id": "ntc", "top": 120, "left": 200, "attrs": {} }
+  ],
+  "connections": [
+    [ "esp:TX", "$serialMonitor:RX", "", [] ],
+    [ "esp:RX", "$serialMonitor:TX", "", [] ],
+    [ "door:1", "esp:27", "green", [] ],
+    [ "door:2", "esp:GND.1", "black", [] ],
+    [ "pir:OUT", "esp:26", "orange", [] ],
+    [ "pir:VCC", "esp:3V3", "red", [] ],
+    [ "pir:GND", "esp:GND.2", "black", [] ],
+    [ "ntc:OUT", "esp:34", "blue", [] ],
+    [ "ntc:VCC", "esp:3V3", "red", [] ],
+    [ "ntc:GND", "esp:GND.3", "black", [] ]
+  ]
+}
