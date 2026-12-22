@@ -112,6 +112,56 @@ bool sendBatch() {
     return false;
 }
 
+void handleDoor(uint32_t ms, uint32_t nowS) {
+    switch (door.update(digitalRead(kPinDoor) == HIGH, ms)) {
+        case Debouncer::Edge::Rising:
+            record(EventType::DoorOpen);
+            break;
+        case Debouncer::Edge::Falling:
+            record(EventType::DoorClose);
+            occupancy.onDoorClosed(nowS);
+            break;
+        default:
+            break;
+    }
+}
+
+void handleOccupancy(uint32_t ms, uint64_t upMs, uint32_t nowS) {
+    OccupancyTracker::Change change = occupancy.tick(nowS);
+    bool motion = pir.update(digitalRead(kPinPir) == HIGH, ms) == Debouncer::Edge::Rising;
+    // upMs and not millis(), so the warm-up does not start over when millis() wraps.
+    if (motion && upMs >= kPirWarmupMs) {
+        record(EventType::Motion);
+        change = occupancy.onMotion();
+    }
+    if (change == OccupancyTracker::Change::BecameOccupied) record(EventType::Occupied);
+    if (change == OccupancyTracker::Change::BecameVacant) record(EventType::Vacant);
+    digitalWrite(kPinLed, occupancy.state() == OccupancyTracker::State::Occupied);
+}
+
+// Signed difference, so the comparison stays right across the millis() wrap.
+bool due(uint32_t ms, uint32_t at) {
+    return static_cast<int32_t>(ms - at) >= 0;
+}
+
+void sampleTemperature(uint32_t ms) {
+    if (!due(ms, nextTempAt)) return;
+    int16_t tenths = readTemperature();
+    if (tenths != kInvalidTemperature) record(EventType::Temperature, tenths);
+    nextTempAt = ms + kTempIntervalMs;
+}
+
+void flushQueue(uint32_t ms) {
+    if (WiFi.status() != WL_CONNECTED || queue.empty() || !due(ms, nextSendAt)) return;
+    if (sendBatch()) {
+        backoff.reset();
+        nextSendAt = millis() + kSendIntervalMs;
+    } else {
+        float jitter = static_cast<float>(esp_random() % 1000) / 1000.0f;
+        nextSendAt = millis() + backoff.nextDelayMs(jitter);
+    }
+}
+
 }  // namespace
 
 void setup() {
@@ -138,41 +188,9 @@ void loop() {
     uint64_t upMs = uptime.update(ms);
     uint32_t nowS = static_cast<uint32_t>(upMs / 1000);
 
-    switch (door.update(digitalRead(kPinDoor) == HIGH, ms)) {
-        case Debouncer::Edge::Rising:
-            record(EventType::DoorOpen);
-            break;
-        case Debouncer::Edge::Falling:
-            record(EventType::DoorClose);
-            occupancy.onDoorClosed(nowS);
-            break;
-        default:
-            break;
-    }
-
-    OccupancyTracker::Change change = occupancy.tick(nowS);
-    bool motion = pir.update(digitalRead(kPinPir) == HIGH, ms) == Debouncer::Edge::Rising;
-    if (motion && upMs >= kPirWarmupMs) {  // upMs, so this does not re-arm when millis() wraps
-        record(EventType::Motion);
-        change = occupancy.onMotion();
-    }
-    if (change == OccupancyTracker::Change::BecameOccupied) record(EventType::Occupied);
-    if (change == OccupancyTracker::Change::BecameVacant) record(EventType::Vacant);
-    digitalWrite(kPinLed, occupancy.state() == OccupancyTracker::State::Occupied);
-
-    if (static_cast<int32_t>(ms - nextTempAt) >= 0) {
-        int16_t t = readTemperature();
-        if (t != kInvalidTemperature) record(EventType::Temperature, t);
-        nextTempAt = ms + kTempIntervalMs;
-    }
-
-    if (WiFi.status() == WL_CONNECTED && !queue.empty() && static_cast<int32_t>(ms - nextSendAt) >= 0) {
-        if (sendBatch()) {
-            backoff.reset();
-            nextSendAt = millis() + kSendIntervalMs;
-        } else {
-            nextSendAt = millis() + backoff.nextDelayMs(static_cast<float>(esp_random() % 1000) / 1000.0f);
-        }
-    }
+    handleDoor(ms, nowS);
+    handleOccupancy(ms, upMs, nowS);
+    sampleTemperature(ms);
+    flushQueue(ms);
     delay(5);
 }

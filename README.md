@@ -1,5 +1,7 @@
 # Rumsnod
 
+[![CI](https://github.com/christian-gregorcik/rumsnod/actions/workflows/ci.yml/badge.svg)](https://github.com/christian-gregorcik/rumsnod/actions/workflows/ci.yml)
+
 En sensornod för hotellrum byggd på ESP32. Den läser av dörren, en rörelsesensor och temperaturen,
 räknar ut om rummet är upptaget och skickar händelserna till en liten server som sparar dem i
 PostgreSQL. Receptionen kan sedan se vilka rum som är tomma, till exempel för att städa eller sänka
